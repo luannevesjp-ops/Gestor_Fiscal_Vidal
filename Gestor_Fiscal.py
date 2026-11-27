@@ -1448,7 +1448,7 @@ st.sidebar.markdown("<hr style='margin: 8px 0;'>", unsafe_allow_html=True)
 
 # Define as páginas disponíveis por área
 if st.session_state["menu_area"] == "FISCAL":
-    paginas_disponiveis = ["EMPRESAS", "SIMPLES NACIONAL", "REINF", "DCTF WEB",
+    paginas_disponiveis = ["EMPRESAS", "SIMPLES NACIONAL", "REINF", "DCTF WEB", "DIRB",
                            "DMS", "SERVIÇOS TOMADOS", "SEFAZ", "LEITURA XML DMS", "LEITURA XML REST",
                            "SEFAZ ALTERAÇÃO QUANTIDADE NOTAS", "COMPARAÇÃO DE IMPOSTOS",
                            "CONSULTA LIVROS FISCAIS"]
@@ -6504,6 +6504,100 @@ def pagina_alvaras():
 
 
 # ============================================================================
+# DIRB (menu FISCAL)
+# ============================================================================
+# Aba DIRB da planilha: G = CNPJ (Inscrição), J = Competência, L = Tipo de
+# envio, N = Situação, R = Número da declaração. Código e Razão Social vêm da
+# aba GERAL (mesma do menu EMPRESAS), cruzando pelo CNPJ.
+SHEET_DIRB = "DIRB"
+_DIRB_COLS = {"CNPJ": 6, "Competência": 9, "Tipo da Declaração": 11,
+              "Situação": 13, "Número da Declaração": 17}
+
+
+def _dirb_competencia(valor):
+    if pd.isna(valor) or str(valor).strip() == "":
+        return ""
+    if isinstance(valor, (int, float)):
+        # número serial do Excel (ex.: 46296 = 01/10/2026)
+        data = pd.Timestamp("1899-12-30") + pd.Timedelta(days=int(valor))
+        return data.strftime("%m/%Y")
+    data = pd.to_datetime(valor, errors="coerce", dayfirst=True)
+    return str(valor).strip() if pd.isna(data) else data.strftime("%m/%Y")
+
+
+def _dirb_cnpj(valor):
+    if pd.isna(valor) or str(valor).strip() == "":
+        return ""
+    if isinstance(valor, float):
+        valor = int(valor)
+    return _normaliza_cnpj(valor)
+
+
+def pagina_dirb():
+    st.empty()
+    st.subheader("DIRB")
+
+    df_raw = le_planilha_google(GOOGLE_SHEET_URL, SHEET_DIRB)
+    if df_raw is None:
+        return
+    if df_raw.shape[1] <= max(_DIRB_COLS.values()):
+        st.warning("A aba DIRB não tem as colunas esperadas (G, J, L, N e R).")
+        return
+
+    df = pd.DataFrame({nome: df_raw.iloc[:, idx] for nome, idx in _DIRB_COLS.items()})
+    df["CNPJ"] = df["CNPJ"].apply(_dirb_cnpj)
+    df = df[df["CNPJ"] != ""].copy()
+    if df.empty:
+        st.info("Ainda não há declarações na aba DIRB.")
+        return
+
+    df["Competência"] = df["Competência"].apply(_dirb_competencia)
+    for col in ["Tipo da Declaração", "Situação", "Número da Declaração"]:
+        df[col] = df[col].fillna("").astype(str).str.strip()
+
+    # Código e Razão Social pela aba GERAL (todas as empresas, ativas ou não)
+    df_geral = le_planilha_google(GOOGLE_SHEET_URL, SHEET_EMPRESAS)
+    if df_geral is not None and "CNPJ" in df_geral.columns:
+        emp = df_geral[[c for c in ["Código", "Razão Social", "CNPJ"] if c in df_geral.columns]].copy()
+        emp["CNPJ"] = emp["CNPJ"].apply(_dirb_cnpj)
+        emp = emp[emp["CNPJ"] != ""].drop_duplicates("CNPJ")
+        df = df.merge(emp, on="CNPJ", how="left")
+    for col in ["Código", "Razão Social"]:
+        if col not in df.columns:
+            df[col] = ""
+    df["Razão Social"] = df["Razão Social"].fillna("NÃO CADASTRADA NA ABA GERAL")
+    df["Código"] = df["Código"].apply(
+        lambda v: "" if pd.isna(v) else (str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)))
+
+    df = df[["Código", "Razão Social", "CNPJ", "Competência", "Tipo da Declaração",
+             "Situação", "Número da Declaração"]]
+    df = _sanitiza_df(df)
+
+    competencias = sorted({c for c in df["Competência"] if c},
+                          key=lambda c: (c[-4:], c[:2]) if len(c) == 7 else (c, ""))
+    texto_comp = ", ".join(competencias)
+    st.markdown(f"<p style='text-align:right; font-size:20px;'><b>Total:</b> {len(df)} | "
+                f"<b>Competência:</b> {texto_comp}</p>", unsafe_allow_html=True)
+
+    # etiquetas por situação (Sucesso em verde, demais em laranja/vermelho)
+    badges = ""
+    for situacao, qtd in sorted(df["Situação"].replace("", "Em Branco").value_counts().items()):
+        s = situacao.upper()
+        cor = "#27ae60" if "SUCESSO" in s else ("#c0392b" if ("ERRO" in s or "REJEIT" in s) else "#e67e22")
+        badges += (f"<span style='display:inline-block; margin:3px 6px 3px 0; padding:5px 14px; "
+                   f"background:{cor}; color:#fff; border-radius:20px; font-size:13px; font-weight:600;'>"
+                   f"{situacao}: {qtd}</span>")
+    st.markdown(f"<div style='margin-bottom:10px;'>{badges}</div>", unsafe_allow_html=True)
+
+    exibe_aggrid(df, height=400, grid_key="grid_dirb")
+
+    output = BytesIO()
+    df.to_excel(output, index=False)
+    st.download_button("Baixar Excel", data=output.getvalue(), file_name="dirb.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+# ============================================================================
 # CONSULTA LIVROS FISCAIS (menu FISCAL)
 # ============================================================================
 # O painel vem pronto do programa desktop "Consulta Acesso Contabilista" (SEFAZ
@@ -6606,6 +6700,8 @@ with st.session_state.main_container.container():
         pagina_reinf()
     elif pagina == "DCTF WEB":
         pagina_dctf_web()
+    elif pagina == "DIRB":
+        pagina_dirb()
     elif pagina == "DMS":
         pagina_dms()
     elif pagina == "SERVIÇOS TOMADOS":
