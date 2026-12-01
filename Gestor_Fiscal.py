@@ -461,6 +461,137 @@ def _cert_enviar_drive_lote(itens):
                for nome, *_ in itens], False
 
 
+# ── Leitura dos certificados direto da pasta CERTIFICADOS do Drive ──────────
+# A pasta CERTIFICADOS/<CERT_DRIVE_ESCRITORIO> é a fonte: o que entra por lá
+# (cliente/usuário colocando o .pfx à mão, ou o Importar desta tela) aparece na
+# lista. O ID da pasta-mãe CERTIFICADOS fica nos SECRETS do Streamlit
+# (CERT_DRIVE_PASTA = "...") e NUNCA no código: o repositório é público e a
+# pasta é aberta por link — com o ID qualquer um baixaria os .pfx.
+# Senha: a do nome do arquivo ("SENHA 123456", "senha (Abc1)", "(123456)"...),
+# a do senhas.json da subpasta ou, por último, 1234 / 123456 / 12345678.
+CERT_SENHAS_PADRAO = ["1234", "123456", "12345678"]
+
+
+def _cert_drive_pasta_raiz():
+    try:
+        return str(st.secrets.get("CERT_DRIVE_PASTA", "")).strip()
+    except Exception:   # sem secrets.toml
+        return ""
+
+
+def _cert_senhas_candidatas(nome_arquivo, senha_json=""):
+    """Senhas a testar, na ordem: senhas.json, nome do arquivo, padrões."""
+    stem = re.sub(r"\.(pfx|p12)$", "", nome_arquivo, flags=re.I).strip()
+    cands = [senha_json]
+    m = re.search(r"(?i)senha[\s_\-:]*(.*)$", stem)
+    if m:
+        resto = m.group(1)
+        resto = re.split(r"(?i)\s+venc\b", resto)[0]          # "... VENC 13 09 2027"
+        resto = re.sub(r"\s*\(\d{1,2}\)\s*$", "", resto)       # cópia "(1)", "(2)"
+        par = re.match(r"\(\s*([^)]*?)\s*\)", resto)            # "senha (Auto2026)"
+        if par:
+            cands.append(par.group(1))
+        cands.append(resto.strip())
+        cands.append(resto.split()[0] if resto.split() else "")
+    cands += [p.strip() for p in re.findall(r"\(([^)]+)\)", stem)]   # "..._2245 (123456)"
+    cands += CERT_SENHAS_PADRAO
+    # Sem a palavra "senha": testa as palavras do nome com número ("... Roberta@2026")
+    cands += [p for p in re.split(r"[\s_\-]+", stem)
+              if 4 <= len(p) <= 20 and re.search(r"\d", p)]
+    vistos, saida = set(), []
+    for c in cands:
+        c = str(c or "").strip()
+        if c and c not in vistos:
+            vistos.add(c)
+            saida.append(c)
+    return saida
+
+
+def _cert_drive_baixar(file_id):
+    r = requests.get("https://drive.google.com/uc",
+                     params={"export": "download", "id": file_id}, timeout=30)
+    r.raise_for_status()
+    return r.content
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _cert_drive_ler_arquivo(file_id, nome, senha_json):
+    """Baixa e abre UM .pfx do Drive → (certificado, motivo). Guardado por 24 h
+    pelo ID do arquivo: no Atualizar só os arquivos novos são baixados."""
+    try:
+        conteudo = _cert_drive_baixar(file_id)
+    except Exception as e:
+        return None, f"não baixou ({e})"
+    for senha in _cert_senhas_candidatas(nome, senha_json):
+        try:
+            razao, doc, val_str, val_iso = _cert_ler_pfx(conteudo, senha)
+        except Exception:
+            continue
+        return {
+            "arquivo": nome, "nome_arquivo": nome, "senha": senha,
+            "razao_social": razao or Path(nome).stem, "cnpj": doc,
+            "validade": val_str, "validade_iso": val_iso, "origem": "Drive",
+        }, ""
+    return None, "senha não encontrada (nome do arquivo, senhas.json e 1234/123456/12345678)"
+
+
+@st.cache_data(ttl=600, show_spinner="Lendo certificados da pasta do Drive...")
+def _cert_drive_ler(pasta_raiz, escritorio):
+    """Lê os .pfx/.p12 de CERTIFICADOS/<escritorio>.
+    Retorna (certificados, nao_lidos, erro) — nao_lidos = [(arquivo, motivo)]."""
+    from concurrent.futures import ThreadPoolExecutor
+    try:
+        subs = {_sem_acento(n): i for n, i, pasta in _drive_lista_pasta(pasta_raiz) if pasta}
+        sub = subs.get(_sem_acento(escritorio))
+        if not sub:
+            return [], [], f"Não há a subpasta {escritorio} na pasta CERTIFICADOS do Drive."
+        itens = _drive_lista_pasta(sub)
+    except Exception as e:
+        return [], [], f"Não foi possível ler a pasta do Drive — {e}"
+
+    senhas_json = {}
+    for nome, fid, pasta in itens:
+        if not pasta and nome.lower() == "senhas.json":
+            try:
+                senhas_json = json.loads(_cert_drive_baixar(fid).decode("utf-8") or "{}")
+            except Exception:
+                pass
+    arquivos = [(n, i) for n, i, pasta in itens
+                if not pasta and re.search(r"\.(pfx|p12)$", n, re.I)]
+
+    def _ler(item):
+        nome, fid = item
+        cert, motivo = _cert_drive_ler_arquivo(fid, nome, str(senhas_json.get(nome, "")))
+        return nome, cert, motivo
+
+    certificados, nao_lidos = [], []
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for nome, cert, motivo in pool.map(_ler, arquivos):
+            if cert:
+                certificados.append(cert)
+            else:
+                nao_lidos.append((nome, motivo))
+    return certificados, nao_lidos, ""
+
+
+def _cert_juntar_drive(certs, certs_drive):
+    """Acrescenta à lista os certificados do Drive que ela ainda não tem
+    (mesmo arquivo, ou mesmo CPF/CNPJ + mesma validade = mesmo certificado)."""
+    def _chave(c):
+        d = re.sub(r"\D", "", str(c.get("cnpj", "")).replace(".0", ""))
+        return (d.lstrip("0"), str(c.get("validade_iso", ""))[:10])
+    nomes = {c.get("arquivo") for c in certs} | {c.get("nome_arquivo") for c in certs}
+    chaves = {_chave(c) for c in certs}
+    novos = []
+    for c in certs_drive:
+        if c["arquivo"] in nomes or _chave(c) in chaves:
+            continue
+        nomes.add(c["arquivo"])
+        chaves.add(_chave(c))
+        novos.append(c)
+    return certs + novos, len(novos)
+
+
 def _cert_situacao(validade_iso: str):
     """Retorna (situação, dias) a partir de 'YYYY-MM-DD'."""
     try:
@@ -741,6 +872,32 @@ def pagina_certificados():
             _vistos.add(_c.get("arquivo"))
             _unicos.append(_c)
     dados["certificados"] = _unicos
+
+    # ── Pasta CERTIFICADOS/<escritório> do Drive (fonte principal) ───────────
+    _pasta_drive = _cert_drive_pasta_raiz()
+    if _pasta_drive:
+        c_dr, c_bt_dr = st.columns([4, 1])
+        with c_bt_dr:
+            if st.button("🔄 Atualizar da pasta", key="btn_cert_drive_atualizar",
+                         use_container_width=True):
+                _cert_drive_ler.clear()
+                st.rerun()
+        certs_drive, nao_lidos, erro_drive = _cert_drive_ler(_pasta_drive, CERT_DRIVE_ESCRITORIO)
+        dados["certificados"], n_novos_drive = _cert_juntar_drive(dados["certificados"], certs_drive)
+        with c_dr:
+            if erro_drive:
+                st.warning(f"⚠️ {erro_drive} Mostrando só os certificados da planilha.")
+            else:
+                st.caption(f"☁️ Pasta do Drive CERTIFICADOS/{CERT_DRIVE_ESCRITORIO}: "
+                           f"{len(certs_drive)} certificado(s) lido(s)"
+                           + (f", {n_novos_drive} que não estavam na planilha" if n_novos_drive else "")
+                           + ". Atualiza sozinho a cada 10 min.")
+        if nao_lidos:
+            with st.expander(f"⚠️ {len(nao_lidos)} arquivo(s) da pasta não puderam ser lidos"):
+                st.caption("Coloque a senha no nome do arquivo (ex.: EMPRESA SENHA 1234.pfx) "
+                           "e clique em Atualizar da pasta.")
+                st.dataframe(pd.DataFrame(nao_lidos, columns=["Arquivo", "Motivo"]),
+                             hide_index=True, use_container_width=True)
     certs = dados["certificados"]
 
     if not APPS_SCRIPT_URL:

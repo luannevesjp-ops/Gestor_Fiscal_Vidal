@@ -13,3 +13,6 @@ __pycache__/
 # Ambiente virtual (se existir no futuro)
 venv/
 .env
+
+# Secrets do Streamlit (ID da pasta CERTIFICADOS do Drive) — nunca no Git
+.streamlit/secrets.toml
